@@ -1,0 +1,13 @@
+{
+  "id": "ecb-v1-short",
+  "name": "短包 · 常规跟踪",
+  "description": "内置短跟踪包：15 行左右的电控板启动/采样/心跳日志，正常秒回。",
+  "format": "tkp1",
+  "file": "ecb-v1-short.tkp1",
+  "packet_b64": "VEtQMQEAAAEAAwEBAwECAwEPAwEDAwEEAwIZVFJBQ0UtSUQ9c2hvcnQtZGVtby0wMDAxIAETAwEGAwEHAwEIAwEQAwEOAwEUAwESAwETAwEXAw==",
+  "packet_bytes": 82,
+  "event_count": 33,
+  "expected_lines": 16,
+  "expected_bytes": 2022,
+  "expected_sha256": "947dc3e04082c1bac2990e397aecc3eb7e12f31b3c5d1580b690134055b7443b"
+}

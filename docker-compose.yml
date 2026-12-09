@@ -1,0 +1,39 @@
+services:
+  ecb-tracker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ecb-tracker:1.0.0
+    container_name: ecb-tracker
+    # 8080 is the primary API; 8000 is an extra conventional alias.
+    ports:
+      - "8080:8080"
+      - "8000:8000"
+    environment:
+      # Fixed pool of resident decoder subprocesses (one job per worker).
+      WORKER_COUNT: "3"
+      PORTS: "8080,8000"
+      HOST: "0.0.0.0"
+      # Persistent spooled expanded results + per-worker logs.
+      DATA_DIR: /data
+      SAMPLES_DIR: /srv/samples
+      # Shared in-memory staging cap used only while the hotfix is enabled.
+      HOTFIX_STAGING_CAP_BYTES: "33554432"   # 32 MiB default
+      # Legacy bug-trigger threshold (estimated expanded bytes).
+      LEGACY_STALL_THRESHOLD_BYTES: "2000000" # 2 MiB
+      # Cooperative stall heartbeat cadence / metered legacy staging growth.
+      STALL_TICK_SECONDS: "0.2"
+      STALL_GROW_BYTES: "65536"
+    volumes:
+      - ecb-data:/data
+    init: true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      start_period: 10s
+      retries: 20
+
+volumes:
+  ecb-data:

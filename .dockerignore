@@ -1,0 +1,15 @@
+.git
+.gitignore
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+.data/
+data/
+/tmp/
+*.log
+tests/
+tools/
+verify.sh

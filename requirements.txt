@@ -1,0 +1,8 @@
+# ECB tracker service — Python standard library only.
+#
+# The service intentionally requires NO third-party packages:
+#   * HTTP server : http.server (ThreadingHTTPServer)
+#   * process pool: subprocess + threading
+#   * codec/hash  : struct-less hand-rolled varint + hashlib
+#
+# Python >= 3.10 is required (developed and verified on 3.11).
