@@ -241,6 +241,7 @@ class WorkerPool:
                     "dict_id": 0,
                     "packet_b64": rec.packet_b64,
                     "name": rec.name,
+                    "max_expanded_bytes": rec.max_expanded_bytes,
                 })
                 LOG.info("dispatched %s -> worker %d pid=%d (%s)",
                          rec.id, w.wid, w.pid, rec.name)
@@ -352,8 +353,18 @@ class WorkerPool:
                     rec.status = STATUS_DONE
             else:
                 rec.status = STATUS_ERROR
-                rec.error = str(obj.get("message") or obj.get("error")
+                rec.error = str(obj.get("message") or obj.get("reason")
+                                or obj.get("error")
                                 or "decoder reported an error")
+                rec.error_code = str(obj.get("error_code")
+                                     or obj.get("error") or "decoder_error")
+                offset = obj.get("offset", obj.get("byte_offset"))
+                if offset is None and isinstance(obj.get("byte_offset"), int):
+                    offset = obj["byte_offset"]
+                try:
+                    rec.error_offset = int(offset) if offset is not None else None
+                except (TypeError, ValueError):
+                    rec.error_offset = None
             rec.finished_at = now
             if rec.stall_since is not None and rec.stall_ended_at is None:
                 rec.stall_ended_at = now

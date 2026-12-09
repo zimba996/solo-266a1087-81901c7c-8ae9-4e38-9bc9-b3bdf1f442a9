@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
-"""Generate the built-in short and high-expansion TKP1 sample packets.
+"""Generate the built-in TKP1 sample packets and the malformed corpus.
 
 Run from the repository root:
 
     python3 tools/make_samples.py
 
-Writes ``samples/ecb-v1-short.tkp1``, ``samples/ecb-v1-burst.tkp1`` and
-``samples/*.json`` descriptors (with authoritative expected line/byte/SHA-256
-values produced by the same correct expansion used by the hotfix path).
+Writes:
+
+* ``samples/ecb-v1-short.tkp1(.json)``        regular short tracking packet;
+* ``samples/ecb-v1-burst.tkp1(.json)``        16 MiB dictionary-burst packet;
+* ``samples/ecb-v1-backref-short.tkp1(.json)``  legal 0x04 back-reference packet;
+* ``samples/ecb-v1-backref-burst.tkp1(.json)``  high-expansion back-reference
+  packet (a few hundred bytes -> ~16 MiB via overlapping BACKREF copies);
+* ``samples/malformed/*.tkp1`` + ``manifest.json`` — the malformed corpus,
+  each entry annotated with its category, expected reason fragment and the
+  byte offset where the codec must reject it.
 """
 
 from __future__ import annotations
@@ -23,8 +30,9 @@ sys.path.insert(0, str(ROOT))
 from app import codec  # noqa: E402
 
 SAMPLES_DIR = ROOT / "samples"
+MALFORMED_DIR = SAMPLES_DIR / "malformed"
 
-# Target expanded size for the high-expansion sample (~16 MiB of log text).
+# Target expanded size for the high-expansion samples (~16 MiB of log text).
 BURST_TARGET_BYTES = 16 * 1024 * 1024
 
 
@@ -75,6 +83,55 @@ def burst_specs(repeat: int):
     return specs
 
 
+def backref_short_specs():
+    """Legal 0x04 BACKREF usage, including an overlapping (length > distance)
+    copy and a dictionary + back-reference combination."""
+    d = lambda i: ("d", i)  # noqa: E731
+    n = ("n",)
+    return [
+        ("l", "BACKREF-SHORT-0003 "),
+        d(14), n,                                   # HEARTBEAT line
+        # Repeat the heartbeat line several times via a back-reference whose
+        # length covers multiple periods (overlapping window copy).
+        ("r", codec.ENTRIES[14].utf8_len + 1,
+         (codec.ENTRIES[14].utf8_len + 1) * 3),
+        n,
+        ("l", "PERIOD-ABCD "),
+        # Small periodic pattern: "ABCD" then 16 more bytes copied with
+        # distance 4 -> "ABCDABCDABCDABCDABCD".
+        ("r", 4, 16),
+        n,
+        d(23), n,                                   # SHUTDOWN
+    ]
+
+
+def backref_burst_specs():
+    """A high-expansion packet built almost entirely from BACKREF events.
+
+    One dictionary line is emitted, then a single overlapping BACKREF keeps
+    replaying the same line until the expanded output reaches ~16 MiB.  The
+    whole packet is only a few hundred bytes, yet it exercises the legacy
+    runaway threshold exactly like the dictionary burst — and completes in
+    bounded memory on the hotfix path.
+    """
+    d = lambda i: ("d", i)  # noqa: E731
+    n = ("n",)
+    period = codec.ENTRIES[codec.BURST_ENTRY_INDEX].utf8_len + 1
+    specs = [
+        d(0), n,
+        d(1), n,
+        ("l", "TRACE-ID=backref-burst-0004 "),
+        d(codec.BURST_ENTRY_INDEX), n,
+    ]
+    target_copies = BURST_TARGET_BYTES // period
+    specs.append(("r", period, period * (target_copies - 1)))
+    specs.append(d(19))
+    specs.append(n)
+    specs.append(d(23))
+    specs.append(n)
+    return specs
+
+
 def write_sample(sample_id: str, name: str, description: str, specs) -> dict:
     packet = codec.build_packet(specs)
     stats = codec.analyze_packet(packet)
@@ -95,11 +152,132 @@ def write_sample(sample_id: str, name: str, description: str, specs) -> dict:
         "expected_sha256": stats["sha256"],
     }
     desc_path.write_text(json.dumps(desc, ensure_ascii=False, indent=2) + "\n",
-                          encoding="utf-8")
+                         encoding="utf-8")
     print(f"wrote {pkt_path.name}: packet={len(packet)} bytes, "
           f"expanded={stats['bytes']} bytes, lines={stats['lines']}, "
           f"sha256={stats['sha256'][:16]}...")
     return desc
+
+
+def _header(version: int = codec.VERSION, dict_id: int = 0,
+            flags: int = 0) -> bytes:
+    return codec.MAGIC + bytes([version, dict_id, flags])
+
+
+def malformed_cases() -> list[dict]:
+    """Return ``(id, description, category, expected_reason, packet)`` rows.
+
+    Offsets are asserted by the generator against the live codec, so the
+    manifest always documents the exact byte position the service reports.
+    """
+    period = codec.ENTRIES[14].utf8_len + 1
+    return [
+        ("bad-magic", "魔数错误（非 TKP1）", "bad_magic",
+         "magic", b"XXXX\x01\x00\x00" + codec.newline()),
+        ("bad-version", "版本号不支持", "bad_header",
+         "version", _header(version=2) + codec.newline()),
+        ("bad-dict-id", "词典 id 未知", "bad_header",
+         "dictionary id", _header(dict_id=9) + codec.newline()),
+        ("bad-flags", "保留 flags 非零", "bad_header",
+         "flags", _header(flags=1) + codec.newline()),
+        ("truncated-header", "头部截断（不足 7 字节）", "truncated",
+         "truncated TKP1 header", b"TKP1\x01\x00"),
+        ("truncated-varint", "varint 在包尾截断", "truncated",
+         "truncated uvarint",
+         _header() + bytes([codec.TAG_DICT, 0x80])),
+        ("truncated-literal", "LITERAL 载荷截断", "truncated",
+         "truncated literal",
+         _header() + codec.TAG_LITERAL.to_bytes(1, "little")
+         + codec.encode_uvarint(5) + b"abc"),
+        ("truncated-backref", "BACKREF 第二个 varint 截断", "truncated",
+         "truncated uvarint",
+         _header() + codec.TAG_BACKREF.to_bytes(1, "little")
+         + codec.encode_uvarint(4) + b"\x80"),
+        ("varint-over-64bit", "varint 超过 64 位", "varint_overflow",
+         "64 bits",
+         _header() + bytes([codec.TAG_DICT]) + b"\xff" * 9 + b"\x02"),
+        ("unknown-tag", "未知事件 tag 0x09", "bad_tag",
+         "unknown event tag", _header() + b"\x09"),
+        ("dict-index-out-of-range", "词典下标越界", "dict_out_of_range",
+         "dictionary index out of range",
+         _header() + codec.dict_ref(len(codec.ENTRIES))),
+        ("backref-distance-zero", "回引距离为 0（合法域 1..65536）",
+         "backref_out_of_range", "distance",
+         _header() + codec.backref(1, 1)[:1]
+         + codec.encode_uvarint(0) + codec.encode_uvarint(1)),
+        ("backref-distance-too-large", "回引距离超过 65536",
+         "backref_out_of_range", "distance",
+         _header() + codec.backref(1, 1)[:1]
+         + codec.encode_uvarint(65537) + codec.encode_uvarint(1)),
+        ("backref-length-zero", "回引复制长度为 0",
+         "backref_out_of_range", "length",
+         _header() + codec.backref(1, 1)[:1]
+         + codec.encode_uvarint(1) + codec.encode_uvarint(0)),
+        ("backref-no-history", "已展开字节不足，回引越界",
+         "backref_out_of_range", "expanded byte",
+         _header() + codec.backref(1, 1)),
+        ("backref-history-short", "回引距离大于当前已展开长度",
+         "backref_out_of_range", "expanded byte",
+         _header() + codec.literal(b"abc")
+         + codec.backref(4, 2)),
+        ("trailing-after-end", "0x00 END 后存在多余字节",
+         "trailing_bytes", "trailing",
+         _header() + bytes([codec.TAG_END, 0x00])),
+        ("invalid-utf8", "展开结果不是合法 UTF-8",
+         "invalid_utf8", "UTF-8",
+         _header() + codec.literal(b"\xff\xfe\xfd") + codec.newline()),
+        ("expansion-over-limit", "展开字节数超过请求上限",
+         "expansion_limit", "exceeds per-request limit",
+         _header() + codec.literal(b"ab") + codec.backref(2, 10000)),
+        ("legal-backref-control", "控制组：合法回引（不得出现在畸形语料中）",
+         "control", "",
+         _header() + codec.literal(b"ABCD") + codec.backref(4, 8)
+         + codec.newline()),
+    ]
+
+
+def write_malformed_corpus(limit_bytes: int = 100) -> dict:
+    MALFORMED_DIR.mkdir(parents=True, exist_ok=True)
+    manifest_cases = []
+    for cid, desc, category, reason_fragment, packet in malformed_cases():
+        pkt_path = MALFORMED_DIR / f"{cid}.tkp1"
+        pkt_path.write_bytes(packet)
+        case_limit = limit_bytes if category == "expansion_limit" else None
+        if category == "control":
+            # The control packet must validate successfully.
+            codec.validate_packet(packet)
+            expected_offset = None
+            expected_reason = ""
+        else:
+            try:
+                codec.validate_packet(packet, max_bytes=case_limit)
+                raise RuntimeError(f"{cid} was expected to be rejected")
+            except codec.PacketError as exc:
+                assert reason_fragment in exc.message, (cid, exc.message)
+                expected_offset = exc.offset
+                expected_reason = reason_fragment
+        manifest_cases.append({
+            "id": cid,
+            "file": pkt_path.name,
+            "description": desc,
+            "category": category,
+            "expected_category": category,
+            "expected_reason_contains": expected_reason,
+            "expected_offset": expected_offset,
+            "validate_max_bytes": case_limit,
+            "submit_max_expanded_bytes": case_limit,
+            "packet_bytes": len(packet),
+            "packet_b64": base64.b64encode(packet).decode("ascii"),
+        })
+        print(f"malformed/{cid}.tkp1: reject offset={expected_offset} "
+              f"reason~={expected_reason!r}")
+    manifest = {"format": "tkp1", "count": len(manifest_cases),
+                "cases": manifest_cases}
+    (MALFORMED_DIR / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8")
+    print(f"wrote manifest with {len(manifest_cases)} corpus entries")
+    return manifest
 
 
 def main() -> int:
@@ -115,12 +293,28 @@ def main() -> int:
     repeat = max(1, BURST_TARGET_BYTES // line_len)
     write_sample(
         "ecb-v1-burst",
-        "高膨胀样包 · 突发",
+        "高膨胀样包 · 词典突发",
         f"内置高膨胀包：同一高频遥测词典条目重复 {repeat} 次，"
         f"紧凑包约 {line_len * repeat // 4096} KiB 展开为约 "
         f"{BURST_TARGET_BYTES // 1024 // 1024} MiB 明文，触发旧解码路径卡死。",
         burst_specs(repeat),
     )
+    write_sample(
+        "ecb-v1-backref-short",
+        "回引样包 · 合法 0x04",
+        "内置回引样包：演示 0x04 BACKREF 的普通复制与长度超过距离的重叠复制，"
+        "始终走正确单遍展开路径。",
+        backref_short_specs(),
+    )
+    write_sample(
+        "ecb-v1-backref-burst",
+        "高膨胀样包 · 回引突发",
+        "内置回引高膨胀包：一条遥测词典行后用单个重叠 BACKREF 回放出约 "
+        f"{BURST_TARGET_BYTES // 1024 // 1024} MiB 明文；未热修时复现旧路径"
+        "卡死，热修后以有界内存单遍展开完成。",
+        backref_burst_specs(),
+    )
+    write_malformed_corpus()
     return 0
 
 

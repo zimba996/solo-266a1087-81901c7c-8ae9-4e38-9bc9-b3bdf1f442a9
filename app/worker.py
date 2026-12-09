@@ -82,13 +82,20 @@ def _split_chunks(data: bytes, size: int = CHUNK_BYTES):
 
 
 def run_correct_expansion(rid: str, events, writer: EventWriter,
-                          path: str) -> dict:
-    """The fixed hotfix expansion: single ordered pass, streamed, hashed."""
+                          path: str,
+                          max_bytes: int | None = None) -> dict:
+    """The fixed hotfix expansion: single ordered pass, streamed, hashed.
+
+    ``max_bytes`` bounds the per-request expanded size; the streaming codec
+    rejects an over-limit expansion (and any invalid UTF-8) before more than
+    one chunk is staged.
+    """
     digest = hashlib.sha256()
     total = 0
     lines = 0
     t0 = time.monotonic()
-    for big in codec.iter_expanded(events):
+    for big in codec.iter_expanded(events, max_bytes=max_bytes,
+                                   validate_utf8=True):
         for piece in _split_chunks(big):
             digest.update(piece)
             total += len(piece)
@@ -102,6 +109,7 @@ def run_correct_expansion(rid: str, events, writer: EventWriter,
         "sha256": digest.hexdigest(),
         "elapsed_ms": int((time.monotonic() - t0) * 1000),
         "pid": os.getpid(),
+        "max_expanded_bytes": max_bytes,
     }
     writer.meta(rid, meta)
     return meta
@@ -156,38 +164,75 @@ def run_legacy_runaway(rid: str, events, state: WorkerState,
     return False
 
 
+def _packet_error_payload(exc: Exception) -> dict:
+    """Structured error frame carrying reason + packet byte offset."""
+    payload = {
+        "error": "bad_packet",
+        "error_code": "bad_packet",
+        "message": f"{type(exc).__name__}: {exc}",
+    }
+    if isinstance(exc, codec.PacketError):
+        payload["message"] = exc.message
+        payload["reason"] = exc.message
+        payload["offset"] = exc.offset
+        payload["byte_offset"] = exc.offset
+    return payload
+
+
 def process_job(msg: dict, state: WorkerState, writer: EventWriter) -> None:
     rid = str(msg.get("req_id", ""))
+    raw_limit = msg.get("max_expanded_bytes")
+    try:
+        max_bytes = int(raw_limit) if raw_limit is not None else None
+    except (TypeError, ValueError):
+        max_bytes = None
+    if max_bytes is not None and max_bytes <= 0:
+        max_bytes = None
     try:
         packet = base64.b64decode(msg.get("packet_b64", ""), validate=True)
         _dict_id, events = codec.decode_packet(packet)
+        # Full bounded validation *before* any legacy/hotfix path decision:
+        # malformed packets (bad refs, invalid UTF-8, over-limit expansion)
+        # are rejected immediately and can never park a worker.
+        codec.validate_packet(packet, max_bytes=max_bytes)
     except Exception as exc:  # malformed packet: report, keep worker alive
-        LOG.exception("failed to decode job %s", rid)
-        writer.error(rid, {"error": "bad_packet", "message": f"{type(exc).__name__}: {exc}"})
+        LOG.warning("rejected job %s: %s", rid, exc)
+        writer.error(rid, _packet_error_payload(exc))
         return
 
     estimated = codec.estimate_expanded_bytes(events)
     try:
         if state.hotfix_enabled:
-            run_correct_expansion(rid, events, writer, path="hotfix")
+            run_correct_expansion(rid, events, writer, path="hotfix",
+                                  max_bytes=max_bytes)
             return
         if estimated >= state.legacy_threshold:
             switched = run_legacy_runaway(
                 rid, events, state, writer, estimated)
             if switched:
                 run_correct_expansion(rid, events, writer,
-                                      path="hotfix-recovered")
+                                      path="hotfix-recovered",
+                                      max_bytes=max_bytes)
             # if shutting down, the parent will terminate us
             return
-        run_correct_expansion(rid, events, writer, path="legacy-correct")
+        run_correct_expansion(rid, events, writer, path="legacy-correct",
+                              max_bytes=max_bytes)
     except BrokenPipeError:
         LOG.error("stdout pipe closed while processing %s", rid)
         raise
     except Exception as exc:
         LOG.exception("worker job failed: %s", rid)
         try:
-            writer.error(rid, {"error": "worker_exception",
-                               "message": f"{type(exc).__name__}: {exc}"})
+            payload = {"error": "worker_exception",
+                       "error_code": "worker_exception",
+                       "message": f"{type(exc).__name__}: {exc}"}
+            if isinstance(exc, codec.PacketError):
+                payload.update({
+                    "error": "bad_packet", "error_code": "bad_packet",
+                    "message": exc.message, "reason": exc.message,
+                    "offset": exc.offset, "byte_offset": exc.offset,
+                })
+            writer.error(rid, payload)
         except Exception:
             pass
 

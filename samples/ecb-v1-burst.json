@@ -1,6 +1,6 @@
 {
   "id": "ecb-v1-burst",
-  "name": "高膨胀样包 · 突发",
+  "name": "高膨胀样包 · 词典突发",
   "description": "内置高膨胀包：同一高频遥测词典条目重复 44150 次，紧凑包约 4095 KiB 展开为约 16 MiB 明文，触发旧解码路径卡死。",
   "format": "tkp1",
   "file": "ecb-v1-burst.tkp1",

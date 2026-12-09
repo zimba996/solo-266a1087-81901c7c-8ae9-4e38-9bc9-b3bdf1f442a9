@@ -1,4 +1,4 @@
-"""TKP1 compact tracking-packet codec, built-in dictionary and expansion.
+"""TKP1 compact tracking-packet codec, built-in dictionary, expansion and packing.
 
 The compact packet is a small length-framed binary event stream.  It is the
 *same* format used by the built-in samples and by custom submissions (the HTTP
@@ -9,40 +9,80 @@ Wire layout
     magic    : 4 bytes  ``b"TKP1"``
     version  : u8       ``0x01``
     dict_id  : u8       dictionary registry index (``0`` = built-in ecb-v1)
-    flags    : u8       reserved (``0``)
+    flags    : u8       reserved (must be ``0``)
     events   : frames until EOF (an optional ``TAG_END`` terminates):
 
-    tag 0x00            END (optional)
+    tag 0x00            END (optional; no bytes may follow it)
     tag 0x01 DICT       uvarint dictionary index
     tag 0x02 LITERAL    uvarint byte length + raw UTF-8 bytes
     tag 0x03 NEWLINE    emits one LF (``0x0a``)
+    tag 0x04 BACKREF    uvarint distance + uvarint length
+                        * distance: 1..65536, counted backwards inside the
+                          already expanded byte stream;
+                        * length  : non-zero number of bytes to copy;
+                        * length MAY exceed distance: the copied window is
+                          re-read as it grows (overlapping / LZ-style copy).
 
-All integers are unsigned LEB128 varints.  Expansion is a single ordered
-pass: dictionary text / literal bytes / newlines are concatenated in stream
-order.  The fixed ordering is what guarantees byte-exact output, stable line
-counts and a deterministic SHA-256.
+All integers are unsigned LEB128 varints (max 64 bits).  Expansion is a single
+ordered pass: dictionary text / literal bytes / newlines / back-reference
+copies are concatenated in stream order.  The expansion working set is bounded
+by :data:`MAX_BACKREF_DISTANCE` plus one chunk, so decoder memory does not grow
+with the expanded length.
+
+Every malformed-packet failure is raised as :class:`PacketError` carrying both
+a human-readable reason and the byte offset inside the packet at which the
+problem was detected (``offset`` is ``None`` only for failures that have no
+single packet position, e.g. a non-bytes argument).
 """
 
 from __future__ import annotations
 
+import codecs
 import hashlib
+from array import array
 from dataclasses import dataclass
-from typing import Iterator, List, Sequence, Tuple
+from typing import Iterator, List, Optional, Sequence, Tuple
 
 MAGIC = b"TKP1"
 VERSION = 1
 DICT_ID_ECB_V1 = 0
+HEADER_SIZE = 7
 
 TAG_END = 0x00
 TAG_DICT = 0x01
 TAG_LITERAL = 0x02
 TAG_NEWLINE = 0x03
+TAG_BACKREF = 0x04
+
+TAG_NAMES = {
+    TAG_END: "END",
+    TAG_DICT: "DICT",
+    TAG_LITERAL: "LITERAL",
+    TAG_NEWLINE: "NEWLINE",
+    TAG_BACKREF: "BACKREF",
+}
 
 CHUNK_SIZE = 64 * 1024
+MAX_BACKREF_DISTANCE = 65536
+MAX_VARINT_BYTES = 10
 
 
 class PacketError(ValueError):
-    """Raised when a compact packet is malformed or references bad data."""
+    """Raised when a compact packet is malformed or references bad data.
+
+    ``offset`` is the zero-based byte offset inside the packet where the
+    problem was detected.
+    """
+
+    def __init__(self, message: str, offset: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.offset = offset
+
+    def __str__(self) -> str:  # pragma: no cover - trivial
+        if self.offset is None:
+            return self.message
+        return f"{self.message} (byte offset {self.offset})"
 
 
 # ---------------------------------------------------------------------------
@@ -50,7 +90,7 @@ class PacketError(ValueError):
 # ---------------------------------------------------------------------------
 
 def encode_uvarint(n: int) -> bytes:
-    if not isinstance(n, int) or n < 0:
+    if not isinstance(n, int) or isinstance(n, bool) or n < 0:
         raise PacketError(f"invalid uvarint value: {n!r}")
     out = bytearray()
     while True:
@@ -63,20 +103,39 @@ def encode_uvarint(n: int) -> bytes:
             return bytes(out)
 
 
+def uvarint_size(n: int) -> int:
+    """Number of bytes ``encode_uvarint`` would emit for ``n``."""
+    if n < 0:
+        raise PacketError(f"invalid uvarint value: {n!r}")
+    size = 1
+    while n > 0x7F:
+        n >>= 7
+        size += 1
+    return size
+
+
 def decode_uvarint(buf: bytes, pos: int) -> Tuple[int, int]:
+    """Decode one unsigned LEB128 at ``pos``; return ``(value, new_pos)``."""
     result = 0
     shift = 0
     while True:
         if pos >= len(buf):
-            raise PacketError("truncated uvarint")
+            raise PacketError("truncated uvarint: packet ends inside varint",
+                              offset=pos)
         b = buf[pos]
-        pos += 1
+        if shift == 63:
+            # Tenth byte carries at most one value bit and no continuation.
+            if b & 0x80 or b > 0x01:
+                raise PacketError("uvarint exceeds 64 bits", offset=pos)
+            result |= (b & 0x7F) << 63
+            return result, pos + 1
         result |= (b & 0x7F) << shift
+        pos += 1
         if not (b & 0x80):
             return result, pos
         shift += 7
-        if shift > 63:
-            raise PacketError("uvarint too long")
+        if shift > 63:  # defensive; the shift==63 branch is the real bound
+            raise PacketError("uvarint exceeds 64 bits", offset=pos)
 
 
 # ---------------------------------------------------------------------------
@@ -90,8 +149,12 @@ class DictEntry:
     text: str
 
     @property
+    def utf8(self) -> bytes:
+        return self.text.encode("utf-8")
+
+    @property
     def utf8_len(self) -> int:
-        return len(self.text.encode("utf-8"))
+        return len(self.utf8)
 
 
 DICT_NAME = "ecb-v1"
@@ -193,6 +256,31 @@ BURST_ENTRY_INDEX = next(i for i, e in enumerate(ENTRIES)
                          if e.code == "TELEMETRY_HF")
 
 
+def format_document() -> dict:
+    return {
+        "magic": "TKP1",
+        "version": VERSION,
+        "integer_encoding": "unsigned LEB128 varint (max 64 bits)",
+        "max_backref_distance": MAX_BACKREF_DISTANCE,
+        "tags": [
+            {"tag": "0x00", "name": "END", "payload": "none",
+             "note": "optional terminator; no bytes may follow it"},
+            {"tag": "0x01", "name": "DICT", "payload": "uvarint index",
+             "note": f"index in 0..{len(ENTRIES) - 1} (built-in {DICT_NAME})"},
+            {"tag": "0x02", "name": "LITERAL",
+             "payload": "uvarint byte length + raw UTF-8 bytes",
+             "note": "bytes must be valid UTF-8 in the expanded stream"},
+            {"tag": "0x03", "name": "NEWLINE", "payload": "none",
+             "note": "emits one 0x0A byte"},
+            {"tag": "0x04", "name": "BACKREF",
+             "payload": "uvarint distance + uvarint length",
+             "note": "distance 1..65536 backwards into already expanded "
+                     "bytes; length non-zero; length may exceed distance "
+                     "(overlapping copy)"},
+        ],
+    }
+
+
 def dictionary_document() -> dict:
     return {
         "dict_id": DICT_ID_ECB_V1,
@@ -205,6 +293,7 @@ def dictionary_document() -> dict:
              "utf8_bytes": e.utf8_len}
             for e in ENTRIES
         ],
+        "packet_format": format_document(),
     }
 
 
@@ -215,6 +304,7 @@ def dictionary_document() -> dict:
 #   ("d", dict_index)          dictionary reference
 #   ("l", "text" | b"bytes")   literal UTF-8 / raw bytes
 #   ("n",)                     newline
+#   ("r", distance, length)    back-reference
 #   ("end",)                   explicit terminator (optional)
 
 def dict_ref(index: int) -> bytes:
@@ -234,6 +324,18 @@ def newline() -> bytes:
     return bytes([TAG_NEWLINE])
 
 
+def backref(distance: int, length: int) -> bytes:
+    distance = int(distance)
+    length = int(length)
+    if not (1 <= distance <= MAX_BACKREF_DISTANCE):
+        raise PacketError(
+            f"backref distance must be in 1..{MAX_BACKREF_DISTANCE}, got {distance}")
+    if length < 1:
+        raise PacketError(f"backref length must be non-zero, got {length}")
+    return (bytes([TAG_BACKREF]) + encode_uvarint(distance)
+            + encode_uvarint(length))
+
+
 def encode_event(spec: Sequence) -> bytes:
     kind = spec[0]
     if kind == "d":
@@ -242,6 +344,8 @@ def encode_event(spec: Sequence) -> bytes:
         return literal(spec[1])
     if kind == "n":
         return newline()
+    if kind == "r":
+        return backref(spec[1], spec[2])
     if kind == "end":
         return bytes([TAG_END])
     raise PacketError(f"unknown event spec: {spec!r}")
@@ -259,38 +363,101 @@ def build_packet(specs: Sequence[Sequence],
     return bytes(out)
 
 
+# ---------------------------------------------------------------------------
+# Parsing (offset-aware)
+# ---------------------------------------------------------------------------
+# Decoded event tuples carry the tag's byte offset as their last element:
+#   ("d", index, offset)
+#   ("l", payload_bytes, offset)
+#   ("n", offset)
+#   ("r", distance, length, offset)
+
+def event_offset(ev: Sequence) -> Optional[int]:
+    kind = ev[0]
+    if kind == "r":
+        return ev[3] if len(ev) > 3 else None
+    if kind == "n":
+        return ev[1] if len(ev) > 1 else None
+    return ev[2] if len(ev) > 2 else None
+
+
 def decode_packet(data: bytes) -> Tuple[int, List[Tuple]]:
-    """Return ``(dict_id, events)`` where events are ``("d", i)`` etc."""
+    """Strictly parse a TKP1 packet.
+
+    Returns ``(dict_id, events)``.  Raises :class:`PacketError` with a byte
+    offset for any bad magic/header field, truncation, over-long varint,
+    out-of-range dictionary/back-reference or trailing bytes after END.
+    """
     if not isinstance(data, (bytes, bytearray)):
         raise PacketError("packet must be bytes")
     data = bytes(data)
-    if len(data) < 7 or data[:4] != MAGIC:
-        raise PacketError("bad TKP1 magic (expected b'TKP1')")
-    version = data[4]
-    if version != VERSION:
-        raise PacketError(f"unsupported TKP1 version: {version}")
+    if len(data) < HEADER_SIZE:
+        if len(data) < 4 or data[:4] == MAGIC[:len(data)]:
+            raise PacketError(
+                f"truncated TKP1 header: need {HEADER_SIZE} bytes, "
+                f"got {len(data)}", offset=len(data))
+        raise PacketError("bad TKP1 magic (expected b'TKP1')", offset=0)
+    if data[:4] != MAGIC:
+        raise PacketError("bad TKP1 magic (expected b'TKP1')", offset=0)
+    if data[4] != VERSION:
+        raise PacketError(
+            f"unsupported TKP1 version: {data[4]} (supported: {VERSION})",
+            offset=4)
     dict_id = data[5]
-    # flags = data[6]
-    pos = 7
+    if dict_id != DICT_ID_ECB_V1:
+        raise PacketError(
+            f"unknown dictionary id {dict_id} (supported: 0 = {DICT_NAME})",
+            offset=5)
+    flags = data[6]
+    if flags != 0:
+        raise PacketError(f"unsupported flags byte 0x{flags:02x} (must be 0x00)",
+                          offset=6)
+
+    pos = HEADER_SIZE
     events: List[Tuple] = []
+    end_offset: Optional[int] = None
     while pos < len(data):
+        tag_offset = pos
         tag = data[pos]
         pos += 1
         if tag == TAG_END:
+            end_offset = tag_offset
+            if pos < len(data):
+                raise PacketError(
+                    f"trailing {len(data) - pos} byte(s) after 0x00 END tag",
+                    offset=pos)
             break
         if tag == TAG_DICT:
             idx, pos = decode_uvarint(data, pos)
-            events.append(("d", idx))
+            if idx >= len(ENTRIES):
+                raise PacketError(
+                    f"dictionary index out of range: {idx} "
+                    f"(valid 0..{len(ENTRIES) - 1})", offset=tag_offset)
+            events.append(("d", idx, tag_offset))
         elif tag == TAG_LITERAL:
             n, pos = decode_uvarint(data, pos)
             if n > len(data) - pos:
-                raise PacketError("truncated literal payload")
-            events.append(("l", data[pos:pos + n]))
+                raise PacketError(
+                    f"truncated literal payload: need {n} byte(s), "
+                    f"{len(data) - pos} available", offset=tag_offset)
+            events.append(("l", data[pos:pos + n], tag_offset))
             pos += n
         elif tag == TAG_NEWLINE:
-            events.append(("n",))
+            events.append(("n", tag_offset))
+        elif tag == TAG_BACKREF:
+            distance, pos = decode_uvarint(data, pos)
+            length, pos = decode_uvarint(data, pos)
+            if not (1 <= distance <= MAX_BACKREF_DISTANCE):
+                raise PacketError(
+                    f"backref distance out of range: {distance} "
+                    f"(valid 1..{MAX_BACKREF_DISTANCE})", offset=tag_offset)
+            if length < 1:
+                raise PacketError("backref length must be non-zero",
+                                  offset=tag_offset)
+            events.append(("r", distance, length, tag_offset))
         else:
-            raise PacketError(f"unknown event tag 0x{tag:02x} at offset {pos - 1}")
+            raise PacketError(
+                f"unknown event tag 0x{tag:02x}", offset=tag_offset)
     return dict_id, events
 
 
@@ -298,9 +465,11 @@ def specs_from_json(obj) -> List[Tuple]:
     """Convert the convenient JSON event form into codec specs.
 
     Accepted forms per event:
-      {"t": "dict", "i": 3}      / {"t":"d","index":3}
-      {"t": "lit", "s": ".."}    / {"t":"l","text":".."}  (UTF-8)
-      {"t": "nl"}                 / {"t":"n"}
+      {"t": "dict", "i": 3}        / {"t":"d","index":3}
+      {"t": "lit", "s": ".."}      / {"t":"l","text":".."}  (UTF-8)
+      {"t": "nl"}                   / {"t":"n"}
+      {"t": "r", "distance": D, "length": L}
+        (aliases: backref/back; dist/d; length/copy/len/l)
     """
     if not isinstance(obj, list):
         raise PacketError("events must be a JSON list")
@@ -324,6 +493,20 @@ def specs_from_json(obj) -> List[Tuple]:
                 raise PacketError("literal event needs string data")
         elif t in ("nl", "n", "newline"):
             specs.append(("n",))
+        elif t in ("r", "ref", "backref", "back"):
+            distance = ev.get("distance", ev.get("dist", ev.get("d")))
+            length = ev.get("length", ev.get("copy",
+                                             ev.get("len", ev.get("l"))))
+            if distance is None or length is None:
+                raise PacketError(
+                    "backref event needs distance and length")
+            distance, length = int(distance), int(length)
+            if not (1 <= distance <= MAX_BACKREF_DISTANCE):
+                raise PacketError(
+                    f"backref distance must be in 1..{MAX_BACKREF_DISTANCE}")
+            if length < 1:
+                raise PacketError("backref length must be non-zero")
+            specs.append(("r", distance, length))
         else:
             raise PacketError(f"unknown event type: {t!r}")
     return specs
@@ -335,47 +518,148 @@ def specs_from_json(obj) -> List[Tuple]:
 
 def iter_expanded(events: Sequence[Tuple],
                   entries: Sequence[DictEntry] = ENTRIES,
-                  chunk_size: int = CHUNK_SIZE) -> Iterator[bytes]:
-    """Yield expanded plaintext as bounded byte chunks, in exact order."""
-    buf = bytearray()
+                  chunk_size: int = CHUNK_SIZE,
+                  max_bytes: Optional[int] = None,
+                  validate_utf8: bool = False) -> Iterator[bytes]:
+    """Yield expanded plaintext as bounded byte chunks, in exact order.
 
-    def extend_with(text: str) -> None:
-        buf.extend(text.encode("utf-8"))
+    The working set is bounded regardless of the expanded length:
+
+    * ``out`` holds at most ``chunk_size`` plus one emitted piece;
+    * ``history`` holds at most :data:`MAX_BACKREF_DISTANCE` already-expanded
+      bytes (the legal BACKREF look-behind window);
+    * overlapping back-reference copies are tiled into bounded blocks from the
+      fixed look-behind window instead of materialising the whole output.
+
+    ``max_bytes`` rejects expansions that would exceed that many output bytes;
+    ``validate_utf8`` incrementally verifies that every emitted piece is valid
+    UTF-8.  Both failures raise :class:`PacketError` with a byte offset.
+    """
+    out = bytearray()
+    history = bytearray()
+    total = 0
+    decoder = (codecs.getincrementaldecoder("utf-8")(errors="strict")
+               if validate_utf8 else None)
+
+    def _check_limit(add: int, offset: Optional[int]) -> None:
+        nonlocal total
+        if max_bytes is not None and total + add > max_bytes:
+            raise PacketError(
+                f"expansion size {total + add} exceeds per-request limit "
+                f"of {max_bytes} expanded byte(s)", offset=offset)
+
+    def _emit(piece: bytes) -> Iterator[bytes]:
+        """Admit one piece and flush full chunks immediately.
+
+        Because flushing happens inside every emission (including the slices
+        of a huge back-reference/literal), ``out`` never exceeds roughly one
+        chunk and the working set stays independent of the expanded length.
+        """
+        nonlocal total
+        if decoder is not None:
+            try:
+                decoder.decode(piece, final=False)
+            except UnicodeDecodeError as exc:
+                raise PacketError(
+                    "expanded byte stream is not valid UTF-8: "
+                    f"{exc.reason}", offset=total + exc.start) from exc
+        total += len(piece)
+        out.extend(piece)
+        history.extend(piece)
+        if len(history) > MAX_BACKREF_DISTANCE:
+            del history[:-MAX_BACKREF_DISTANCE]
+        while len(out) >= chunk_size:
+            block = bytes(out[:chunk_size])
+            del out[:chunk_size]
+            yield block
 
     for ev in events:
         kind = ev[0]
+        offset = event_offset(ev)
         if kind == "d":
             idx = ev[1]
             if idx < 0 or idx >= len(entries):
-                raise PacketError(f"dictionary index out of range: {idx}")
-            extend_with(entries[idx].text)
+                raise PacketError(
+                    f"dictionary index out of range: {idx}", offset=offset)
+            _check_limit(len(entries[idx].utf8), offset)
+            yield from _emit(entries[idx].utf8)
         elif kind == "l":
-            buf.extend(ev[1])
+            piece = bytes(ev[1])
+            _check_limit(len(piece), offset)
+            for start in range(0, len(piece), chunk_size):
+                yield from _emit(piece[start:start + chunk_size])
         elif kind == "n":
-            buf.append(0x0A)
+            _check_limit(1, offset)
+            yield from _emit(b"\n")
+        elif kind == "r":
+            distance, length = ev[1], ev[2]
+            if distance > len(history):
+                raise PacketError(
+                    f"backref distance {distance} exceeds {len(history)} "
+                    "expanded byte(s) available", offset=offset)
+            _check_limit(length, offset)
+            # LZ-style overlapping copy: byte k of the copy equals output byte
+            # (current_length - distance + k).  Hence the copy is the current
+            # look-behind window P (``distance`` bytes) repeated and truncated
+            # to ``length`` — including when length > distance.  Blocks are
+            # exact multiples of ``distance`` (so the period phase never
+            # restarts at a chunk boundary); temporary memory stays bounded to
+            # one block (<= chunk_size + distance) regardless of copy length.
+            window = bytes(history[-distance:])
+            block_reps = max(1, chunk_size // distance)
+            block = window * block_reps
+            remaining = length
+            while remaining >= len(block):
+                yield from _emit(block)
+                remaining -= len(block)
+            if remaining:
+                yield from _emit(block[:remaining])
         else:
-            raise PacketError(f"unknown decoded event: {kind!r}")
-        while len(buf) >= chunk_size:
-            yield bytes(buf[:chunk_size])
-            del buf[:chunk_size]
-    if buf:
-        yield bytes(buf)
+            raise PacketError(f"unknown decoded event: {kind!r}",
+                              offset=offset)
+
+    if decoder is not None:
+        try:
+            decoder.decode(b"", final=True)
+        except UnicodeDecodeError as exc:
+            raise PacketError(
+                "expanded byte stream is not valid UTF-8: "
+                f"{exc.reason}", offset=total + exc.start) from exc
+    if out:
+        yield bytes(out)
 
 
 def expand_packet(data: bytes,
-                  entries: Sequence[DictEntry] = ENTRIES) -> bytes:
+                  entries: Sequence[DictEntry] = ENTRIES,
+                  max_bytes: Optional[int] = None) -> bytes:
     _, events = decode_packet(data)
-    return b"".join(iter_expanded(events, entries))
+    return b"".join(iter_expanded(events, entries, max_bytes=max_bytes,
+                                  validate_utf8=True))
+
+
+def validate_packet(data: bytes, max_bytes: Optional[int] = None) -> None:
+    """Full bounded validation pass: structure, references, UTF-8 and cap.
+
+    Consumes the expansion stream without retaining it (bounded memory) and
+    raises :class:`PacketError` on the first problem.  Used by decoder workers
+    so malformed packets are rejected *before* any legacy/hotfix path decision.
+    """
+    _dict_id, events = decode_packet(data)
+    for _chunk in iter_expanded(events, max_bytes=max_bytes,
+                                validate_utf8=True):
+        pass
 
 
 def analyze_packet(data: bytes,
-                   entries: Sequence[DictEntry] = ENTRIES) -> dict:
+                   entries: Sequence[DictEntry] = ENTRIES,
+                   max_bytes: Optional[int] = None) -> dict:
     """Streaming expansion statistics: exact bytes, LF line count, SHA-256."""
     _, events = decode_packet(data)
     digest = hashlib.sha256()
     total = 0
     lines = 0
-    for chunk in iter_expanded(events, entries):
+    for chunk in iter_expanded(events, entries, max_bytes=max_bytes,
+                               validate_utf8=True):
         digest.update(chunk)
         total += len(chunk)
         lines += chunk.count(b"\n")
@@ -393,7 +677,141 @@ def estimate_expanded_bytes(events: Sequence[Tuple],
                 total += entries[idx].utf8_len
         elif ev[0] == "l":
             total += len(ev[1])
+        elif ev[0] == "r":
+            total += int(ev[2])
         else:  # newline
             total += 1
     return total
 
+
+# ---------------------------------------------------------------------------
+# Plaintext -> TKP1 packing (UTF-8 API)
+# ---------------------------------------------------------------------------
+
+_PACK_HASH_BITS = 16
+_PACK_HASH_SIZE = 1 << _PACK_HASH_BITS
+_PACK_MIN_MATCH = 4
+
+
+def _hash4(data: bytes, pos: int) -> int:
+    return ((data[pos] << 24) | (data[pos + 1] << 16)
+            | (data[pos + 2] << 8) | data[pos + 3]) & (_PACK_HASH_SIZE - 1)
+
+
+def pack_text(text: str, *, use_dictionary: bool = True) -> bytes:
+    """Pack UTF-8 plaintext into a TKP1 packet.
+
+    Single-pass LZ-style encoder with a fixed 64 KiB look-behind window (the
+    BACKREF distance limit) and optional built-in dictionary references.
+    Memory is bounded by the window plus a fixed-size hash head table, so it
+    does not grow with the input length beyond the input/output buffers
+    themselves.  Repeated log lines collapse into a few BACKREF bytes each,
+    keeping highly repetitive logs well under 5% of the original size.
+    """
+    if not isinstance(text, str):
+        raise PacketError("pack_text expects a UTF-8 str")
+    data = text.encode("utf-8")
+    n = len(data)
+
+    # Dictionary entries keyed by their first four UTF-8 bytes (entries are
+    # long, so a dictionary match always beats emitting literals).
+    dict_by_prefix: dict = {}
+    if use_dictionary:
+        for entry in ENTRIES:
+            raw = entry.utf8
+            if len(raw) >= 4:
+                dict_by_prefix.setdefault(raw[:4], []).append(entry)
+
+    # head[h] = most recent position whose 4-byte hash is h.  Fixed size;
+    # stale positions are rejected by the 64 KiB distance check.
+    head = array("i", [-1]) * _PACK_HASH_SIZE
+    specs: List[Tuple] = []
+    literal_run = bytearray()
+
+    def flush_literals() -> None:
+        if literal_run:
+            specs.append(("l", bytes(literal_run)))
+            literal_run.clear()
+
+    i = 0
+    while i < n:
+        # --- candidate 1: full built-in dictionary entry ------------------
+        dict_match_len = 0
+        dict_match_idx: Optional[int] = None
+        if use_dictionary and i + 4 <= n:
+            for entry in dict_by_prefix.get(data[i:i + 4], ()):
+                raw = entry.utf8
+                if len(raw) > n - i:
+                    continue
+                if data[i:i + len(raw)] == raw:
+                    dict_match_len = len(raw)
+                    dict_match_idx = entry.index
+                    break
+
+        # --- candidate 2: backward reference inside the 64 KiB window ------
+        back_distance = 0
+        back_length = 0
+        if i + 4 <= n:
+            j = head[_hash4(data, i)]
+            if j >= 0:
+                distance = i - j
+                if 1 <= distance <= MAX_BACKREF_DISTANCE:
+                    k = 0
+                    limit = n - i
+                    # Overlapping match: source byte repeats every `distance`.
+                    while k < limit and data[i + k] == data[j + (k % distance)]:
+                        k += 1
+                    cost = 1 + uvarint_size(distance) + uvarint_size(k)
+                    if k >= _PACK_MIN_MATCH and k > cost:
+                        back_distance, back_length = distance, k
+
+        if dict_match_len >= back_length and dict_match_idx is not None \
+                and dict_match_len >= _PACK_MIN_MATCH:
+            flush_literals()
+            specs.append(("d", dict_match_idx))
+            end = i + dict_match_len
+        elif back_length > 0:
+            flush_literals()
+            specs.append(("r", back_distance, back_length))
+            end = i + back_length
+        else:
+            literal_run.append(data[i])
+            if i + 4 <= n:
+                head[_hash4(data, i)] = i
+            i += 1
+            continue
+
+        # Record hashes at the match boundaries (bounded work per emission)
+        # so the next repetitive region can find its predecessor.
+        for p in range(i, min(end, i + 64)):
+            if p + 4 <= n:
+                head[_hash4(data, p)] = p
+        if end - 1 + 4 <= n:
+            head[_hash4(data, end - 1)] = end - 1
+        i = end
+
+    flush_literals()
+    return build_packet(specs)
+
+
+def pack_stats(text: str, *, use_dictionary: bool = True) -> dict:
+    """Pack plaintext and return the packet plus authoritative expansion stats."""
+    if not isinstance(text, str):
+        raise PacketError("pack_stats expects a UTF-8 str")
+    original = text.encode("utf-8")
+    packet = pack_text(text, use_dictionary=use_dictionary)
+    stats = analyze_packet(packet)
+    if stats["bytes"] != len(original):
+        # Defensive: the packer must always round-trip byte-exactly.
+        raise PacketError(
+            f"internal packer round-trip mismatch: {stats['bytes']} vs "
+            f"{len(original)} bytes")
+    return {
+        "packet": packet,
+        "packet_bytes": len(packet),
+        "expanded_bytes": stats["bytes"],
+        "expanded_lines": stats["lines"],
+        "expanded_sha256": stats["sha256"],
+        "original_bytes": len(original),
+        "ratio": (len(packet) / len(original)) if original else 0.0,
+    }

@@ -1,0 +1,13 @@
+{
+  "id": "ecb-v1-backref-short",
+  "name": "回引样包 · 合法 0x04",
+  "description": "内置回引样包：演示 0x04 BACKREF 的普通复制与长度超过距离的重叠复制，始终走正确单遍展开路径。",
+  "format": "tkp1",
+  "file": "ecb-v1-backref-short.tkp1",
+  "packet_b64": "VEtQMQEAAAITQkFDS1JFRi1TSE9SVC0wMDAzIAEOAwRkrAIDAgxQRVJJT0QtQUJDRCAEBBADARcD",
+  "packet_bytes": 57,
+  "event_count": 10,
+  "expected_lines": 7,
+  "expected_bytes": 546,
+  "expected_sha256": "c17cfe5039e5d24ff26ff25b6c7711aface8eb0560d8aafb03539b1817b5e24a"
+}

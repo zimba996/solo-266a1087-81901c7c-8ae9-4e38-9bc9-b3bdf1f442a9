@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import signal
@@ -39,6 +40,8 @@ from app import codec  # noqa: E402
 
 BURST_SAMPLE = "ecb-v1-burst"
 SHORT_SAMPLE = "ecb-v1-short"
+BACKREF_SHORT_SAMPLE = "ecb-v1-backref-short"
+BACKREF_BURST_SAMPLE = "ecb-v1-backref-burst"
 CAP_SMALL = 1 * 1024 * 1024  # 1 MiB shared staging cap for the stress phase
 
 
@@ -327,6 +330,152 @@ def run_scenario(base: str, chk: Checker, spawned_pid: int | None) -> None:
     chk.check(m.get("status") == "done" and txt_b == codec.expand_packet(pkt_b),
               "custom (base64 form) expansion exact", str(m.get("error")))
 
+    # ------------------------------------------------- 4b. BACKREF 0x04 codec
+    print("\n[4b] 0x04 BACKREF codec semantics (incl. overlapping copy)")
+    # Independent byte-by-byte LZ reference over an event stream.
+    def lz_reference(seed: bytes, distance: int, length: int) -> bytes:
+        out = bytearray(seed)
+        for _ in range(length):
+            out.append(out[-distance])
+        return bytes(out)
+
+    for seed_len, distance, length in (
+            (6, 3, 10), (1, 1, 5000), (4, 4, 16), (8, 5, 70003),
+            (65536, 65536, 200000), (10, 3, 300001)):
+        seed = (b"ABCDEFGHIJ" * (seed_len // 10 + 1))[:seed_len]
+        pkt = codec.build_packet([("l", seed), ("r", distance, length)])
+        chk.check(codec.expand_packet(pkt) == lz_reference(seed, distance, length),
+                  f"backref d={distance} l={length} matches byte reference")
+    # JSON event form for back-refs round-trips through the service.
+    br_events = [{"t": "l", "s": "ABCD"},
+                 {"t": "r", "distance": 4, "length": 40}, {"t": "nl"}]
+    br_pkt = codec.build_packet(codec.specs_from_json(br_events))
+    st, j, _ = call(base, "POST", "/api/packets",
+                    {"name": "backref-json", "events": br_events})
+    chk.check(st == 202, "backref events-JSON accepted", str(j))
+    br_rid = j["request_id"]
+    m = wait_done(base, br_rid, 30)
+    st, br_txt, _ = fetch_text(base, br_rid)
+    chk.check(m.get("status") == "done" and br_txt == codec.expand_packet(br_pkt),
+              "backref JSON packet expansion exact", str(m.get("error")))
+
+    # Legal back-reference samples exposed and byte-exact against the oracle.
+    st, sj2, _ = call(base, "GET", "/api/samples")
+    sample_ids = {s["id"] for s in sj2["samples"]}
+    chk.check({BACKREF_SHORT_SAMPLE, BACKREF_BURST_SAMPLE} <= sample_ids,
+              "both back-reference samples present", str(sorted(sample_ids)))
+    for sid in (BACKREF_SHORT_SAMPLE, BACKREF_BURST_SAMPLE):
+        f = ROOT / "samples" / f"{sid}.tkp1"
+        local = codec.analyze_packet(f.read_bytes())
+        s = next(x for x in sj2["samples"] if x["id"] == sid)
+        chk.check(local["sha256"] == s["expected_sha256"]
+                  and local["lines"] == s["expected_lines"]
+                  and local["bytes"] == s["expected_bytes"],
+                  f"{sid} descriptor matches oracle", local["sha256"][:12])
+
+    # --------------------------------------------- 4c. malformed packet corpus
+    print("\n[4c] malformed corpus: reason + byte offset, no result left")
+    st, mc, _ = call(base, "GET", "/api/malformed")
+    cases = mc.get("cases", [])
+    mal = [c for c in cases if c["category"] != "control"]
+    chk.check(st == 200 and len(mal) >= 15,
+              "malformed corpus exposed", f"count={len(mal)}")
+    for c in mal:
+        body = {"name": c["id"], "packet_b64": c["packet_b64"]}
+        if c.get("submit_max_expanded_bytes") is not None:
+            body["max_expanded_bytes"] = c["submit_max_expanded_bytes"]
+        st, doc, _ = call(base, "POST", "/api/packets", body)
+        ok = (st == 400 and doc.get("error", {}).get("code") == "bad_packet"
+              and isinstance(doc["error"].get("offset"), int))
+        chk.check(ok, f"malformed {c['id']} -> 400 with offset",
+                  f"status={st} offset={doc.get('error', {}).get('offset')} "
+                  f"want={c['expected_offset']}")
+        if ok:
+            chk.check(doc["error"]["offset"] == c["expected_offset"],
+                      f"malformed {c['id']} offset exact",
+                      f"{doc['error']['offset']} vs {c['expected_offset']}")
+    # The control (legal) packet must be accepted and expand fine.
+    ctrl = next(c for c in cases if c["category"] == "control")
+    st, j, _ = call(base, "POST", "/api/packets",
+                    {"name": "ctrl", "packet_b64": ctrl["packet_b64"]})
+    chk.check(st == 202, "legal control packet accepted", str(st))
+    m = wait_done(base, j["request_id"], 30)
+    chk.check(m.get("status") == "done", "control packet expands",
+              str(m.get("error")))
+    # A rejected request never creates a request id or a result file.
+    st, doc, _ = call(base, "POST", "/api/packets",
+                      {"name": "nope", "packet_b64": mal[0]["packet_b64"]})
+    chk.check(st == 400 and "request_id" not in doc,
+              "rejected packet returns no request id")
+
+    # -------------------------------------------------- 4d. UTF-8 packing API
+    print("\n[4d] UTF-8 plaintext packing API + <=5% size guarantee")
+    rep_text = (codec.ENTRIES[codec.BURST_ENTRY_INDEX].text + "\n") * 2000
+    st, pk, _ = call(base, "POST", "/api/pack", {"name": "rep", "text": rep_text})
+    chk.check(st == 200 and pk.get("roundtrip_ok") is True,
+              "pack API returns a round-trippable packet", str(st))
+    chk.check(pk["ratio_pct"] <= 5.0,
+              "repeated log packs to <=5% of original",
+              f"{pk['ratio_pct']}% ({pk['packet_bytes']}/{pk['original_bytes']})")
+    chk.check(pk["expanded_sha256"] ==
+              hashlib.sha256(rep_text.encode("utf-8")).hexdigest()
+              and pk["expanded_lines"] == rep_text.count("\n"),
+              "pack stats match original lines + SHA-256")
+    # Repack the full 16 MiB burst plaintext; must stay tiny and round-trip.
+    burst_plain = codec.expand_packet(
+        base64.b64decode(samples[BURST_SAMPLE]["packet_b64"])).decode("utf-8")
+    st, pk2, _ = call(base, "POST", "/api/pack",
+                      {"name": "burst-repack", "text": burst_plain})
+    chk.check(st == 200 and pk2["ratio_pct"] <= 5.0 and pk2["roundtrip_ok"],
+              "16 MiB burst plaintext packs to <=5% and round-trips",
+              f"{pk2['ratio_pct']}%")
+    chk.check(pk2["expanded_sha256"] == samples[BURST_SAMPLE]["expected_sha256"],
+              "repacked burst SHA-256 identical to original expansion")
+    # Pack + submit in one call, then fetch exact text.
+    st, pk3, _ = call(base, "POST", "/api/pack",
+                      {"name": "pack-submit", "text": rep_text, "submit": True})
+    chk.check(st == 200 and pk3.get("request_id"), "pack+submit accepted", str(st))
+    m = wait_done(base, pk3["request_id"], 60)
+    st, p_txt, _ = fetch_text(base, pk3["request_id"])
+    chk.check(m.get("status") == "done" and p_txt.decode("utf-8") == rep_text,
+              "packed+submitted text re-expands byte-identically",
+              str(m.get("error")))
+    # Unique (incompressible) text still round-trips even if larger.
+    uniq = "".join(f"line-{i:09d}-{uuid.uuid4().hex}\n" for i in range(800))
+    st, pk4, _ = call(base, "POST", "/api/pack",
+                      {"name": "uniq", "text": uniq, "use_dictionary": False})
+    chk.check(st == 200 and pk4["roundtrip_ok"],
+              "unique text still round-trips", str(st))
+    chk.check(codec.expand_packet(
+        base64.b64decode(pk4["packet_b64"])).decode() == uniq,
+        "unique packed bytes oracle-equal")
+
+    # ------------------------------------------- 4e. per-request expansion cap
+    print("\n[4e] per-request expanded-byte limit (over-limit leaves nothing)")
+    cap_pkt = codec.build_packet([("l", b"ab"), ("r", 2, 5000)])
+    st, doc, _ = call(base, "POST", "/api/packets",
+                      {"name": "capped",
+                       "packet_b64": base64.b64encode(cap_pkt).decode(),
+                       "max_expanded_bytes": 100})
+    chk.check(st == 400 and doc["error"]["code"] == "bad_packet"
+              and isinstance(doc["error"]["offset"], int),
+              "over-limit expansion rejected synchronously with offset",
+              str(doc.get("error")))
+    # Exact boundary is allowed.
+    boundary_pkt = codec.build_packet([("l", "abcdef"), ("r", 3, 4)])  # 10 B
+    st, j, _ = call(base, "POST", "/api/packets",
+                    {"name": "boundary",
+                     "packet_b64": base64.b64encode(boundary_pkt).decode(),
+                     "max_expanded_bytes": 10})
+    m = wait_done(base, j["request_id"], 30)
+    chk.check(m.get("status") == "done" and m.get("bytes") == 10,
+              "expansion exactly at the limit succeeds", str(m.get("status")))
+    st, doc, _ = call(base, "POST", "/api/packets",
+                      {"name": "badlimit",
+                       "packet_b64": base64.b64encode(boundary_pkt).decode(),
+                       "max_expanded_bytes": 0})
+    chk.check(st == 400, "non-positive limit rejected with 400", str(st))
+
     # ----------------------------------------------------------- 5. reproduce stuck
     print("\n[5] high-expansion burst fills workers -> stuck + queued")
     burst_rids = []
@@ -446,6 +595,80 @@ def run_scenario(base: str, chk: Checker, spawned_pid: int | None) -> None:
     chk.check(dd["hotfix"]["staging_peak_bytes"] <= 2 * 1024 * 1024,
               "hotfix staging peak within 2 MiB session cap",
               f"peak={dd['hotfix']['staging_peak_bytes']}")
+
+    # ----------------------------- 6b. high-expansion BACKREF bomb hotfix flow
+    print("\n[6b] high-expansion BACKREF bomb: stuck w/o hotfix, recover in place")
+    # Withdraw first to reproduce the legacy stall on the back-reference bomb.
+    drained = wait_until(lambda: (
+        call(base, "GET", "/api/diagnostics")[1]["requests"]["counts"]
+        if call(base, "GET", "/api/diagnostics")[0] == 200 else None),
+        10, 0.2)
+    # Ensure idle, then disable the hotfix.
+    def _idle():
+        st, d, _ = call(base, "GET", "/api/diagnostics")
+        if st != 200:
+            return None
+        c = d["requests"]["counts"]
+        return d if (c["queued"] + c["stuck"] + c["expanding"]
+                     + c["dispatched"]) == 0 else None
+    wait_until(_idle, 30, 0.25)
+    st, off, _ = call(base, "POST", "/api/hotfix/disable")
+    chk.check(st == 200 and off.get("enabled") is False,
+              "hotfix withdrawn before backref-bomb reproduction", str(st))
+    pids_pre = tuple(sorted(
+        call(base, "GET", "/api/diagnostics")[1]["worker_pids"]))
+    bomb_rids = []
+    for _ in range(3):
+        st, j, _ = call(base, "POST",
+                        f"/api/samples/{BACKREF_BURST_SAMPLE}/submit")
+        chk.check(st == 202, "backref bomb accepted", j.get("request_id", ""))
+        bomb_rids.append(j["request_id"])
+
+    def _bomb_stuck():
+        st, d, _ = call(base, "GET", "/api/diagnostics")
+        if st == 200 and all(r in d["stuck_requests"] for r in bomb_rids):
+            return d
+        return None
+    bd = wait_until(_bomb_stuck, 20, 0.25)
+    chk.check(bd is not None, "legal high-expansion backref packets stall "
+              "without hotfix", str(bd and bd["stuck_requests"]))
+    if bd:
+        chk.check(tuple(sorted(bd["worker_pids"])) == pids_pre and
+                  all(w["alive"] for w in bd["workers"]),
+                  "PIDs alive and unchanged while backref bomb is stuck")
+    st, hf, _ = call(base, "POST", "/api/hotfix/enable",
+                     {"staging_cap_bytes": CAP_SMALL})
+    chk.check(st == 200 and hf.get("all_acked"),
+              "hotfix re-enabled live for backref bombs")
+    exp_bomb = next(s for s in sj["samples"]
+                    if s["id"] == BACKREF_BURST_SAMPLE)
+    local_bomb = (ROOT / "samples" / f"{BACKREF_BURST_SAMPLE}.tkp1").read_bytes()
+    expected_bomb_text = codec.expand_packet(local_bomb)
+    for rid in bomb_rids:
+        m = wait_done(base, rid, 120)
+        chk.check(m.get("status") == "done"
+                  and m.get("sha256") == exp_bomb["expected_sha256"]
+                  and m.get("lines") == exp_bomb["expected_lines"]
+                  and m.get("bytes") == exp_bomb["expected_bytes"],
+                  f"backref bomb {rid[-8:]} exact after recovery",
+                  str(m.get("error")))
+        chk.check(m.get("expansion_path") == "hotfix-recovered",
+                  "backref bomb re-ran in the original child",
+                  m.get("expansion_path"))
+        st, txt, _ = fetch_text(base, rid)
+        chk.check(st == 200 and txt == expected_bomb_text,
+                  f"backref bomb {rid[-8:]} full text byte-exact")
+    st, fd, _ = call(base, "GET", "/api/diagnostics")
+    chk.check(tuple(sorted(fd["worker_pids"])) == pids_pre,
+              "PIDs still unchanged after backref-bomb recovery")
+    chk.check(fd["hotfix"]["staging_peak_bytes"] <= CAP_SMALL,
+              "backref-bomb staging peak within 1 MiB cap",
+              f"peak={fd['hotfix']['staging_peak_bytes']}")
+    wait_until(_idle, 30, 0.25)
+    st, fd, _ = call(base, "GET", "/api/diagnostics")
+    chk.check(fd["hotfix"]["staging_current_bytes"] == 0,
+              "staging drained back to zero after backref bombs",
+              f"current={fd['hotfix']['staging_current_bytes']}")
 
     # ----------------------------------------------------------- 7. cap concurrency
     print("\n[7] concurrent big+short under shared 1 MiB staging cap")

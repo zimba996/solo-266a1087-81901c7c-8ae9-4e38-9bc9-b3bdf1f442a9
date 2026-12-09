@@ -1,0 +1,13 @@
+{
+  "id": "ecb-v1-backref-burst",
+  "name": "高膨胀样包 · 回引突发",
+  "description": "内置回引高膨胀包：一条遥测词典行后用单个重叠 BACKREF 回放出约 16 MiB 明文；未热修时复现旧路径卡死，热修后以有界内存单遍展开完成。",
+  "format": "tkp1",
+  "file": "ecb-v1-backref-burst.tkp1",
+  "packet_b64": "VEtQMQEAAAEAAwEBAwIcVFJBQ0UtSUQ9YmFja3JlZi1idXJzdC0wMDA0IAESAwT8Aqz7/wcBEwMBFwM=",
+  "packet_bytes": 59,
+  "event_count": 12,
+  "expected_lines": 44154,
+  "expected_bytes": 16777477,
+  "expected_sha256": "df1aa2eb34df96cfed762bfb62795d80d6ee34823422c169b05219788d05da5d"
+}

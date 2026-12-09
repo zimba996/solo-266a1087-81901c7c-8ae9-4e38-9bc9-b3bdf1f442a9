@@ -111,12 +111,14 @@ def _iso(ts: Optional[float]) -> Optional[str]:
 
 class RequestRecord:
     def __init__(self, request_id: str, name: str, packet_b64: str,
-                 packet_bytes: int, source: str) -> None:
+                 packet_bytes: int, source: str,
+                 max_expanded_bytes: Optional[int] = None) -> None:
         self.id = request_id
         self.name = name
         self.packet_b64 = packet_b64
         self.packet_bytes = packet_bytes
         self.source = source
+        self.max_expanded_bytes = max_expanded_bytes
 
         self.created_at = time.time()
         self.created_iso = utc_now_iso()
@@ -138,6 +140,8 @@ class RequestRecord:
         self.child_lines: Optional[int] = None
         self.path_used: Optional[str] = None
         self.error: Optional[str] = None
+        self.error_code: Optional[str] = None
+        self.error_offset: Optional[int] = None
 
         self.result_path: Optional[Path] = None
         self.sink: Optional[SpoolSink] = None
@@ -168,6 +172,7 @@ class RequestRecord:
             "status": self.status,
             "queue_position": self.queue_position,
             "packet_bytes": self.packet_bytes,
+            "max_expanded_bytes": self.max_expanded_bytes,
             "worker_id": self.worker_id,
             "worker_pid": self.worker_pid,
             "created_at": self.created_iso,
@@ -187,6 +192,9 @@ class RequestRecord:
             "child_staging_bytes": self.child_staging,
             "child_staging_peak_bytes": self.child_staging_peak,
             "error": self.error,
+            "error_code": self.error_code,
+            "error_offset": self.error_offset,
+            "error_byte_offset": self.error_offset,
         }
 
 

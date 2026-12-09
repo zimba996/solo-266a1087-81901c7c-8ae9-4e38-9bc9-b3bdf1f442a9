@@ -61,7 +61,10 @@ class EcbHTTPServer(ThreadingHTTPServer):
 
 MAX_BODY_BYTES = 64 * 1024 * 1024
 MAX_PACKET_BYTES = 32 * 1024 * 1024
+MAX_TEXT_BYTES = 48 * 1024 * 1024
 DEFAULT_CAP_BYTES = 32 * 1024 * 1024
+MIN_EXPANSION_LIMIT = 1
+MAX_EXPANSION_LIMIT = 512 * 1024 * 1024
 
 DASHBOARD_HTML = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
@@ -132,13 +135,27 @@ a{color:var(--acc)} .small{font-size:12px;color:var(--mut)}
   <div id="samples">加载中…</div>
 </section>
 <section class="wide">
-  <h2>③ 自定义同格式包（提交 JSON 体到 /api/packets）</h2>
+  <h2>③ 自定义同格式包（提交 JSON 体到 /api/packets，支持 0x04 回引 r）</h2>
   <textarea id="customBody">{"name":"custom-demo","events":[{"t":"l","s":"CUSTOM-MARKER-0001\\n"},{"t":"d","i":18},{"t":"nl"},{"t":"d","i":14},{"t":"nl"}]}</textarea>
   <div class="row" style="margin-top:8px">
+    <label class="small">展开字节上限(可选)</label>
+    <input id="customLimit" type="number" min="1" placeholder="无上限" style="width:160px">
     <button class="primary" onclick="submitCustom()">提交自定义包</button>
     <button onclick="fillBurstEvents()">填入高膨胀事件示例</button>
+    <button onclick="fillBackrefEvents()">填入回引事件示例</button>
     <span id="customMsg" class="small"></span>
   </div>
+</section>
+<section class="wide">
+  <h2>③b UTF-8 明文打包（POST /api/pack，LZ 回引 + 词典，重复日志 ≤ 原文 5%）</h2>
+  <textarea id="packBody" placeholder="粘贴要打包的 UTF-8 明文日志…"></textarea>
+  <div class="row" style="margin-top:8px">
+    <button class="primary" onclick="packText()">打包（仅返回 TKP1）</button>
+    <button onclick="packAndSubmit()">打包并提交展开</button>
+    <label class="small"><input type="checkbox" id="packDict" checked style="width:auto"> 启用内置词典</label>
+    <span id="packMsg" class="small"></span>
+  </div>
+  <pre id="packOut" class="small mono" style="background:#0d1117;border:1px solid var(--line);border-radius:7px;padding:8px;max-height:220px;overflow:auto;white-space:pre-wrap"></pre>
 </section>
 <section class="wide">
   <h2>④ 只读诊断（PID / 卡住 / 排队 / 卡顿时长 / 内存暂存峰值）</h2>
@@ -182,6 +199,8 @@ async function submitSample(id){
 async function submitCustom(){
  $('#customMsg').textContent='提交中…';
  try{const body=JSON.parse($('#customBody').value);
+  const lim=parseInt($('#customLimit').value||'',10);
+  if(Number.isFinite(lim)&&lim>0)body.max_expanded_bytes=lim;
   const j=await api('/api/packets',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   $('#customMsg').innerHTML=`已受理 <a href="/api/requests/${j.request_id}" target="_blank">${j.request_id}</a>
    <a href="/api/requests/${j.request_id}/text" target="_blank">全文</a>`;
@@ -192,6 +211,23 @@ function fillBurstEvents(){
  const ev=[];for(let i=0;i<20000;i++){ev.push({t:'d',i:18});ev.push({t:'nl'});}
  $('#customBody').value=JSON.stringify({name:'custom-burst',events:ev});
 }
+function fillBackrefEvents(){
+ // literal "ABCD" then an overlapping backref distance=4 length=40 (period repeat)
+ $('#customBody').value=JSON.stringify({name:'backref-demo',events:[
+   {t:'l',s:'ABCD'},{t:'r',distance:4,length:40},{t:'nl'}]});
+}
+async function doPack(submit){
+ const text=$('#packBody').value;
+ const body={name:'dashboard-pack',text:String(text),use_dictionary:$('#packDict').checked,submit:!!submit};
+ const j=await api('/api/pack',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+ $('#packMsg').innerHTML=`packet=<b>${j.packet_bytes}</b>B / 原文 ${j.original_bytes}B，比率 <b>${(j.ratio_pct).toFixed(3)}%</b>，roundtrip=${j.roundtrip_ok}`+
+   (j.request_id?`，请求 <a href="/api/requests/${j.request_id}" target="_blank">${j.request_id}</a>`:'');
+ $('#packOut').textContent=JSON.stringify({packet_b64:j.packet_b64,packet_hex:j.packet_hex,
+   expanded_bytes:j.expanded_bytes,expanded_lines:j.expanded_lines,expanded_sha256:j.expanded_sha256},null,2);
+ log('pack '+j.packet_bytes+'B ratio='+j.ratio_pct+'%');
+}
+function packText(){doPack(false).catch(e=>$('#packMsg').innerHTML='<span class="bad">'+esc(e.message)+'</span>');}
+function packAndSubmit(){doPack(true).catch(e=>$('#packMsg').innerHTML='<span class="bad">'+esc(e.message)+'</span>');}
 async function enableHf(){
  const cap=Math.max(1,parseInt($('#capMiB').value||'32',10))*1024*1024;
  $('#hfMsg').innerHTML='<span class="mut">正在在线下发热修…</span>';
@@ -252,6 +288,7 @@ class Service:
         self.default_cap = default_cap
         self.samples_dir = Path(samples_dir)
         self.samples = self._load_samples()
+        self.malformed = self._load_malformed()
         self.started = time.time()
 
     def _load_samples(self) -> list[dict]:
@@ -284,8 +321,76 @@ class Service:
                 LOG.exception("failed loading sample %s", pkt_path)
         return samples
 
+    def _load_malformed(self) -> list[dict]:
+        """Load the built-in malformed-packet corpus (with expected reason)."""
+        mal_dir = self.samples_dir / "malformed"
+        manifest_path = mal_dir / "manifest.json"
+        if not manifest_path.exists():
+            return []
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            LOG.exception("failed reading malformed manifest")
+            return []
+        corpus: list[dict] = []
+        for item in manifest.get("cases", []):
+            pkt_path = mal_dir / item["file"]
+            try:
+                blob = pkt_path.read_bytes()
+            except Exception:
+                LOG.exception("missing malformed sample %s", pkt_path)
+                continue
+            observed_offset: int | None = None
+            observed_reason = ""
+            valid = False
+            # Some corpus entries are only malformed under a request limit.
+            case_limit = item.get("validate_max_bytes")
+            try:
+                codec.validate_packet(blob, max_bytes=case_limit)
+                valid = True
+            except codec.PacketError as exc:
+                observed_offset = exc.offset
+                observed_reason = exc.message
+            if item.get("category") == "control":
+                # Control packets must validate; they are still exposed so
+                # clients can assert the service accepts them.
+                if not valid:
+                    LOG.error("control corpus entry %s unexpectedly invalid",
+                              item["id"])
+                    continue
+            else:
+                # Every other corpus entry must be rejected by the codec.
+                if valid:
+                    LOG.error("malformed corpus entry %s unexpectedly valid",
+                              item["id"])
+                    continue
+            doc = {
+                "id": item["id"],
+                "description": item.get("description", ""),
+                "category": item.get("category", ""),
+                "file": item["file"],
+                "packet_b64": base64.b64encode(blob).decode("ascii"),
+                "packet_bytes": len(blob),
+                "valid": valid,
+                "submit_max_expanded_bytes": item.get(
+                    "submit_max_expanded_bytes"),
+                "expected_category": item.get("expected_category",
+                                               item.get("category", "")),
+                "expected_offset": item.get("expected_offset",
+                                             observed_offset),
+                "expected_reason_contains": item.get(
+                    "expected_reason_contains", ""),
+                "observed_offset": observed_offset,
+                "observed_reason": observed_reason,
+            }
+            corpus.append(doc)
+        return corpus
+
     def find_sample(self, sid: str) -> dict | None:
         return next((s for s in self.samples if s["id"] == sid), None)
+
+    def find_malformed(self, mid: str) -> dict | None:
+        return next((m for m in self.malformed if m["id"] == mid), None)
 
     # ----------------------------------------------------------- hotfix ops
 
@@ -336,22 +441,83 @@ class Service:
         return {"enabled": True, "staging_cap_bytes": cap,
                 "budget": self.budget.snapshot()}
 
-    def submit_packet_bytes(self, packet: bytes, name: str, source: str) -> RequestRecord:
+    @staticmethod
+    def normalize_limit(value) -> int | None:
+        if value is None or value == "":
+            return None
+        limit = int(value)
+        if limit < MIN_EXPANSION_LIMIT or limit > MAX_EXPANSION_LIMIT:
+            raise ValueError(
+                f"max_expanded_bytes must be in {MIN_EXPANSION_LIMIT}.."
+                f"{MAX_EXPANSION_LIMIT}")
+        return limit
+
+    def submit_packet_bytes(self, packet: bytes, name: str, source: str,
+                            max_expanded_bytes: int | None = None) -> RequestRecord:
         if len(packet) > MAX_PACKET_BYTES:
             raise ValueError(f"packet too large: {len(packet)} > {MAX_PACKET_BYTES}")
-        # Validate and canonicalize through the decoder.
-        _did, _events = codec.decode_packet(packet)
+        # Full bounded validation before the request is even registered:
+        # bad magic/header, truncation, over-long varints, unknown tags,
+        # dictionary/back-reference overflow, trailing bytes after END,
+        # non-UTF-8 expansion and over-cap expansions are all rejected
+        # synchronously with reason + byte offset (and leave no result).
+        # The streaming validator uses a fixed working set, so this never
+        # allocates memory proportional to the (potentially huge) expansion.
+        try:
+            codec.validate_packet(packet, max_bytes=max_expanded_bytes)
+        except codec.PacketError as exc:
+            raise BadPacket(exc)
         rid = new_request_id()
         rec = RequestRecord(
             request_id=rid, name=name or rid,
             packet_b64=base64.b64encode(packet).decode("ascii"),
-            packet_bytes=len(packet), source=source)
+            packet_bytes=len(packet), source=source,
+            max_expanded_bytes=max_expanded_bytes)
         try:
             (self.state.packets_dir / f"{rid}.tkp1").write_bytes(packet)
         except Exception:
             LOG.warning("could not persist incoming packet %s", rid)
         self.pool.submit(rec)
         return rec
+
+    def pack_plaintext(self, text: str, name: str,
+                       use_dictionary: bool,
+                       submit: bool,
+                       max_expanded_bytes: int | None) -> dict:
+        """UTF-8 plaintext -> TKP1 packing (and optional one-step submission)."""
+        if not isinstance(text, str):
+            raise ValueError("'text' must be a UTF-8 string")
+        raw = text.encode("utf-8")
+        if len(raw) > MAX_TEXT_BYTES:
+            raise ValueError(
+                f"plaintext too large: {len(raw)} > {MAX_TEXT_BYTES} bytes")
+        result = codec.pack_stats(text, use_dictionary=use_dictionary)
+        packet = result["packet"]
+        response = {
+            "name": name or "packed",
+            "format": "tkp1",
+            "packet_b64": base64.b64encode(packet).decode("ascii"),
+            "packet_hex": packet.hex(),
+            "packet_bytes": result["packet_bytes"],
+            "original_bytes": result["original_bytes"],
+            "ratio": round(result["ratio"], 6),
+            "ratio_pct": round(result["ratio"] * 100.0, 4),
+            "within_5pct": result["packet_bytes"] <= 1.05 * result["original_bytes"],
+            "expanded_bytes": result["expanded_bytes"],
+            "expanded_lines": result["expanded_lines"],
+            "expanded_sha256": result["expanded_sha256"],
+            "roundtrip_ok": codec.expand_packet(packet) == raw,
+            "max_expanded_bytes": max_expanded_bytes,
+        }
+        if submit:
+            rec = self.submit_packet_bytes(
+                packet, name=name or "packed", source="pack",
+                max_expanded_bytes=max_expanded_bytes)
+            response["request_id"] = rec.id
+            response["status"] = rec.status
+            response["poll_url"] = f"/api/requests/{rec.id}"
+            response["text_url"] = f"/api/requests/{rec.id}/text"
+        return response
 
     def shutdown(self) -> None:
         self.pool.shutdown()
@@ -361,6 +527,16 @@ class DrainConflict(Exception):
     def __init__(self, active: list[dict]) -> None:
         super().__init__("hotfix withdrawal refused: requests not drained")
         self.active = active
+
+
+class BadPacket(Exception):
+    """A packet rejected synchronously with reason + byte offset."""
+
+    def __init__(self, exc: codec.PacketError) -> None:
+        super().__init__(exc.message)
+        self.reason = exc.message
+        self.offset = exc.offset
+        self.code = "bad_packet"
 
 
 def make_handler(service: Service):
@@ -508,6 +684,10 @@ def make_handler(service: Service):
                 self._send_json(409, {"error": {"code": "not_drained",
                                                 "message": str(exc)},
                                       "active": exc.active})
+            except BadPacket as exc:
+                self._send_json(400, {"error": {
+                    "code": exc.code, "message": exc.reason,
+                    "offset": exc.offset, "byte_offset": exc.offset}})
             except _HttpError as exc:
                 self._err(exc.status, exc.code, exc.message)
             except ValueError as exc:
@@ -564,6 +744,18 @@ def make_handler(service: Service):
                 return self._send_json(200, codec.dictionary_document())
             if path in ("/api/samples", "/api/samples/", "/api/v1/samples"):
                 return self._send_json(200, {"samples": service.samples})
+            if path in ("/api/malformed", "/api/samples/malformed",
+                        "/api/v1/malformed", "/api/malformed-samples"):
+                return self._send_json(200, {
+                    "count": len(service.malformed),
+                    "cases": service.malformed})
+            m = _match(r"^/api/malformed/([A-Za-z0-9._-]+)$", path)
+            if m:
+                doc = service.find_malformed(m.group(1))
+                if not doc:
+                    raise _HttpError(404, "malformed_case_not_found",
+                                     f"unknown malformed case: {m.group(1)}")
+                return self._send_json(200, doc)
             m = _match(r"^/api/samples/([A-Za-z0-9._-]+)$", path)
             if m:
                 s = service.find_sample(m.group(1))
@@ -654,6 +846,9 @@ def make_handler(service: Service):
         def _route_post(self):
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
+            if path in ("/api/pack", "/api/v1/pack", "/api/packets/pack",
+                        "/api/tkp1/pack", "/api/encode"):
+                return self._pack_plaintext()
             if path in ("/api/packets", "/api/submit", "/api/track",
                         "/api/v1/packets", "/api/v1/submit",
                         "/api/tracking/packets", "/api/track-packet"):
@@ -683,27 +878,62 @@ def make_handler(service: Service):
                 return self._route_hotfix_toggle()
             self._err(404, "not_found", f"unknown route: {self.path}")
 
+        def _limit_from_body(self, body: dict):
+            raw = body.get("max_expanded_bytes",
+                           body.get("expansion_limit_bytes",
+                                    body.get("max_bytes")))
+            if raw is None:
+                return None
+            try:
+                return service.normalize_limit(raw)
+            except ValueError:
+                raise
+
         def _submit_custom(self):
             body = self._read_json_body()
             packet = self._parse_packet_body(body)
             name = str(body.get("name") or body.get("label") or "custom")
-            rec = service.submit_packet_bytes(packet, name=name, source="custom")
+            limit = self._limit_from_body(body)
+            rec = service.submit_packet_bytes(
+                packet, name=name, source="custom",
+                max_expanded_bytes=limit)
             self._send_json(202, {
                 "request_id": rec.id,
                 "status": rec.status,
                 "name": rec.name,
                 "packet_bytes": rec.packet_bytes,
+                "max_expanded_bytes": rec.max_expanded_bytes,
                 "poll_url": f"/api/requests/{rec.id}",
                 "text_url": f"/api/requests/{rec.id}/text",
             }, extra_headers={"Location": f"/api/requests/{rec.id}"})
+
+        def _pack_plaintext(self):
+            body = self._read_json_body()
+            if "text" not in body or not isinstance(body["text"], str):
+                raise ValueError("body must contain a UTF-8 string field 'text'")
+            text = body["text"]
+            name = str(body.get("name") or body.get("label") or "packed")
+            use_dict = bool(body.get("use_dictionary",
+                                     body.get("dictionary", True)))
+            submit = bool(body.get("submit", body.get("dispatch", False)))
+            limit = self._limit_from_body(body)
+            result = service.pack_plaintext(
+                text, name=name, use_dictionary=use_dict, submit=submit,
+                max_expanded_bytes=limit)
+            self._send_json(200, result)
 
         def _submit_sample(self, sid: str):
             s = service.find_sample(sid)
             if not s:
                 raise _HttpError(404, "sample_not_found", f"unknown sample: {sid}")
             packet = base64.b64decode(s["packet_b64"])
+            body = {}
+            if int(self.headers.get("Content-Length", "0") or 0) > 0:
+                body = self._read_json_body()
+            limit = self._limit_from_body(body) if body else None
             rec = service.submit_packet_bytes(
-                packet, name=f"sample:{sid}", source=f"sample:{sid}")
+                packet, name=f"sample:{sid}", source=f"sample:{sid}",
+                max_expanded_bytes=limit)
             self._send_json(202, {
                 "request_id": rec.id,
                 "status": rec.status,
@@ -745,19 +975,25 @@ def make_handler(service: Service):
         # ------------------------------------------------------------ meta docs
         def _api_index(self) -> dict:
             return {
-                "service": "ecb-tracker", "version": "1.0.0",
+                "service": "ecb-tracker", "version": "1.1.0",
                 "format": {
                     "id": "tkp1", "magic": "TKP1",
                     "transport": "JSON field packet_b64/packet_hex or events[]",
                     "dictionary": "/api/dictionary",
-                    "expansion": "ordered single-pass dictionary/literal/newline",
+                    "expansion": "ordered single-pass "
+                                 "dictionary/literal/newline/backref(0x04)",
+                    "backref": "tag 0x04 + uvarint distance(1..65536) + "
+                               "uvarint length(non-zero; overlap allowed)",
+                    "packing": "POST /api/pack packs UTF-8 plaintext into TKP1",
                     "sha256": "SHA-256 over exact expanded bytes",
                 },
                 "endpoints": [
                     "GET /api/health", "GET /api/info",
                     "GET /api/diagnostics", "GET /api/dictionary",
-                    "GET /api/samples", "POST /api/samples/{id}/submit",
-                    "POST /api/packets", "GET /api/requests",
+                    "GET /api/samples", "GET /api/malformed",
+                    "POST /api/samples/{id}/submit",
+                    "POST /api/packets", "POST /api/pack",
+                    "GET /api/requests",
                     "GET /api/requests/{id}", "GET /api/requests/{id}/text",
                     "GET /api/requests/{id}/result",
                     "GET /api/hotfix", "POST /api/hotfix/enable",
@@ -768,7 +1004,7 @@ def make_handler(service: Service):
 
         def _info(self) -> dict:
             return {
-                "service": "ecb-tracker", "version": "1.0.0",
+                "service": "ecb-tracker", "version": "1.1.0",
                 "main_pid": os.getpid(),
                 "listen_ports": [p for p in _PORTS],
                 "worker_count": service.pool.worker_count,
@@ -778,11 +1014,19 @@ def make_handler(service: Service):
                 "legacy_stall_threshold_bytes": int(
                     os.environ.get("LEGACY_STALL_THRESHOLD_BYTES", "2000000")),
                 "max_packet_bytes": MAX_PACKET_BYTES,
+                "max_text_bytes": MAX_TEXT_BYTES,
+                "expansion_limit": {
+                    "min": MIN_EXPANSION_LIMIT,
+                    "max": MAX_EXPANSION_LIMIT,
+                    "request_field": "max_expanded_bytes",
+                },
+                "backref": codec.format_document(),
                 "samples": [{"id": s["id"], "packet_bytes": s["packet_bytes"],
                              "expected_bytes": s["expected_bytes"],
                              "expected_lines": s["expected_lines"],
                              "expected_sha256": s["expected_sha256"]}
                             for s in service.samples],
+                "malformed_cases": [m["id"] for m in service.malformed],
             }
 
         def _openapi(self) -> dict:
@@ -795,8 +1039,10 @@ def make_handler(service: Service):
                     "/api/diagnostics": {"get": {"summary": "read-only diagnostics"}},
                     "/api/dictionary": {"get": {"summary": "built-in dictionary"}},
                     "/api/samples": {"get": {"summary": "built-in samples"}},
+                    "/api/malformed": {"get": {"summary": "malformed packet corpus"}},
                     "/api/samples/{id}/submit": {"post": {"summary": "submit sample"}},
                     "/api/packets": {"post": {"summary": "submit custom TKP1 packet"}},
+                    "/api/pack": {"post": {"summary": "pack UTF-8 plaintext into TKP1"}},
                     "/api/requests/{id}": {"get": {"summary": "request metadata"}},
                     "/api/requests/{id}/text": {"get": {"summary": "expanded text"}},
                     "/api/hotfix": {"get": {"summary": "hotfix state"},
